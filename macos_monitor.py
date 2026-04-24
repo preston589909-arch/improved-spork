@@ -82,7 +82,15 @@ def bar(pct: float, width: int = 20) -> Text:
 # ─── Data collectors ──────────────────────────────────────────────────────────
 
 class ThermalCollector:
-    """Reads CPU temperature and fan speeds using multiple methods."""
+    """Reads CPU temperature and fan speeds using multiple methods with caching."""
+
+    _ioreg_cache: Optional[str] = None
+    _ioreg_time: float = 0.0
+    _IOREG_TTL: float = 4.0
+
+    _pm_cache: Optional[str] = None
+    _pm_time: float = 0.0
+    _PM_TTL: float = 4.0
 
     @staticmethod
     def _run(cmd: list[str], timeout: int = 3) -> Optional[str]:
@@ -93,10 +101,76 @@ class ThermalCollector:
             return None
 
     @classmethod
+    def _ioreg(cls) -> Optional[str]:
+        now = time.monotonic()
+        if cls._ioreg_cache is not None and now - cls._ioreg_time < cls._IOREG_TTL:
+            return cls._ioreg_cache
+        out = cls._run(["ioreg", "-r", "-c", "AppleSMC", "-d", "3"], timeout=5)
+        cls._ioreg_cache = out
+        cls._ioreg_time = now
+        return out
+
+    @classmethod
+    def _powermetrics(cls) -> Optional[str]:
+        now = time.monotonic()
+        if cls._pm_cache is not None and now - cls._pm_time < cls._PM_TTL:
+            return cls._pm_cache
+        # sudo -n = non-interactive; works when app is run with sudo or NOPASSWD is set
+        out = cls._run(
+            ["sudo", "-n", "powermetrics", "-n", "1", "-i", "500", "--samplers", "smc"],
+            timeout=8,
+        )
+        cls._pm_cache = out
+        cls._pm_time = now
+        return out
+
+    @staticmethod
+    def _sp78(hex_str: str) -> Optional[float]:
+        """Decode SP78 fixed-point temperature (2 bytes big-endian, /256 = °C)."""
+        try:
+            if len(hex_str) < 4:
+                return None
+            val = int(hex_str[:4], 16) / 256.0
+            return val if 1.0 < val < 150.0 else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _fpe2(hex_str: str) -> Optional[int]:
+        """Decode FPE2 fixed-point fan speed (2 bytes big-endian, >>2 = RPM)."""
+        try:
+            if len(hex_str) < 4:
+                return None
+            rpm = int(hex_str[:4], 16) >> 2
+            return rpm if 0 < rpm < 12000 else None
+        except ValueError:
+            return None
+
+    @classmethod
+    def _parse_powermetrics(cls, out: str) -> tuple[dict[str, float], dict[str, int]]:
+        temps: dict[str, float] = {}
+        fans: dict[str, int] = {}
+        for m in re.finditer(r'CPU die temperature:\s*([\d.]+)', out):
+            temps["CPU Die"] = float(m.group(1))
+        for m in re.finditer(r'GPU die temperature:\s*([\d.]+)', out):
+            temps["GPU Die"] = float(m.group(1))
+        # Generic "X temperature: N C" lines
+        for m in re.finditer(r'([\w][\w ]+temperature):\s*([\d.]+)\s*C', out, re.IGNORECASE):
+            label = m.group(1).strip().title()
+            if label not in {"Cpu Die Temperature", "Gpu Die Temperature"}:
+                temps[label] = float(m.group(2))
+        for i, m in enumerate(re.finditer(r'Fan \d+[^:]*:\s*(\d+)\s*rpm', out, re.IGNORECASE)):
+            fans[f"Fan {i + 1}"] = int(m.group(1))
+        if not fans:
+            for i, m in enumerate(re.finditer(r'Fan:\s*(\d+)\s*rpm', out, re.IGNORECASE)):
+                fans[f"Fan {i + 1}"] = int(m.group(1))
+        return temps, fans
+
+    @classmethod
     def get_temperatures(cls) -> dict[str, float]:
         temps: dict[str, float] = {}
 
-        # psutil (Linux / some macOS Intel)
+        # 1. psutil (Linux / some Intel Macs)
         if hasattr(psutil, "sensors_temperatures"):
             raw = psutil.sensors_temperatures() or {}
             for name, entries in raw.items():
@@ -107,20 +181,37 @@ class ThermalCollector:
         if not IS_MACOS:
             return temps
 
-        # osx-cpu-temp (brew install osx-cpu-temp)
-        out = cls._run(["osx-cpu-temp"])
+        # 2. powermetrics via sudo -n (works if launched with sudo or NOPASSWD)
+        pm = cls._powermetrics()
+        if pm:
+            pm_temps, _ = cls._parse_powermetrics(pm)
+            temps.update(pm_temps)
+            if temps:
+                return temps
+
+        # 3. osx-cpu-temp (brew install osx-cpu-temp) — Intel only, no sudo needed
+        out = cls._run(["osx-cpu-temp", "-c"], timeout=3) or cls._run(["osx-cpu-temp"], timeout=3)
         if out:
             m = re.search(r"([\d.]+)", out)
             if m:
-                temps["CPU (osx-cpu-temp)"] = float(m.group(1))
+                temps["CPU"] = float(m.group(1))
                 return temps
 
-        # ioreg SMC thermal keys
-        out = cls._run(["ioreg", "-r", "-c", "AppleSMC", "-d", "3"], timeout=5)
+        # 4. iStats Ruby gem (gem install iStats)
+        out = cls._run(["istats", "cpu", "--no-graphs"], timeout=4)
         if out:
-            for m in re.finditer(r'"TC(\w{2})"\s*=\s*(\d+)', out):
-                val = float(m.group(2))
-                if 0 < val < 200:
+            m = re.search(r"CPU temp:\s*([\d.]+)", out)
+            if m:
+                temps["CPU (iStats)"] = float(m.group(1))
+                return temps
+
+        # 5. ioreg SMC — values are hex-encoded SP78 fixed-point, NOT plain integers
+        #    e.g.  "TC0P" = <3c000000>  →  0x3c00 / 256 = 60.0 °C
+        out = cls._ioreg()
+        if out:
+            for m in re.finditer(r'"TC(\w{2})"\s*=\s*<([0-9a-f]+)>', out):
+                val = cls._sp78(m.group(2))
+                if val is not None:
                     temps[f"SMC/TC{m.group(1)}"] = val
 
         return temps
@@ -129,33 +220,42 @@ class ThermalCollector:
     def get_fans(cls) -> dict[str, int]:
         fans: dict[str, int] = {}
 
-        # psutil
+        # 1. psutil
         if hasattr(psutil, "sensors_fans"):
             raw = psutil.sensors_fans() or {}
             for name, entries in raw.items():
                 for i, e in enumerate(entries):
-                    label = e.label or f"fan{i}"
-                    fans[f"{name}/{label}"] = int(e.current)
+                    fans[f"{name}/{e.label or i}"] = int(e.current)
 
         if not IS_MACOS:
             return fans
 
-        # ioreg SMC fan keys  (F0Ac = fan 0 actual speed)
-        out = cls._run(["ioreg", "-r", "-c", "AppleSMC", "-d", "3"], timeout=5)
+        # 2. powermetrics
+        pm = cls._powermetrics()
+        if pm:
+            _, pm_fans = cls._parse_powermetrics(pm)
+            fans.update(pm_fans)
+            if fans:
+                return fans
+
+        # 3. iStats
+        out = cls._run(["istats", "fan", "--no-graphs"], timeout=4)
         if out:
-            for m in re.finditer(r'"F(\d+)Ac"\s*=\s*(\d+)', out):
-                fans[f"Fan {int(m.group(1)) + 1}"] = int(m.group(2))
+            for i, m in enumerate(re.finditer(r"Fan \d+ speed:\s*(\d+)", out)):
+                fans[f"Fan {i + 1} (iStats)"] = int(m.group(1))
+            if fans:
+                return fans
+
+        # 4. ioreg SMC — fan actual speed keys: "F0Ac" = <09600000>
+        #    FPE2 format: raw >> 2 = RPM
+        out = cls._ioreg()
+        if out:
+            for m in re.finditer(r'"F(\d+)Ac"\s*=\s*<([0-9a-f]+)>', out):
+                rpm = cls._fpe2(m.group(2))
+                if rpm is not None:
+                    fans[f"Fan {int(m.group(1)) + 1}"] = rpm
 
         return fans
-
-    @classmethod
-    def get_powermetrics_snippet(cls) -> Optional[str]:
-        """Returns a short powermetrics sample (requires sudo)."""
-        out = cls._run(
-            ["sudo", "-n", "powermetrics", "-n", "1", "-i", "1000",
-             "--samplers", "thermal,smc"], timeout=8
-        )
-        return out
 
 
 class NetworkMonitor:
@@ -296,9 +396,10 @@ class ThermalTab(Static):
     def compose(self) -> ComposeResult:
         yield Label("Thermal & Fans", classes="tab-heading")
         yield Static(
-            "[dim]Note: Temperature data requires compatible hardware sensors.\n"
-            "Install [bold]osx-cpu-temp[/bold] via Homebrew for better coverage on Intel Macs.\n"
-            "Apple Silicon temperatures require [bold]sudo powermetrics[/bold].[/dim]\n",
+            "[dim]No data? Try one of these (best → fallback):\n"
+            "  [bold]sudo python3 macos_monitor.py[/bold]            — works on ALL Macs (uses powermetrics)\n"
+            "  [bold]brew install osx-cpu-temp[/bold]                — Intel Macs, no sudo needed\n"
+            "  [bold]sudo gem install iStats && istats[/bold]        — Intel Macs, no sudo at runtime[/dim]\n",
             id="thermal-note",
         )
         yield Label("Temperatures", classes="section-heading")
@@ -666,18 +767,24 @@ class MacOSMonitor(App):
                 color = "red" if val > 90 else "yellow" if val > 75 else "green"
                 tt.add_row(name, Text(f"{val:.1f} °C", style=f"bold {color}"))
         else:
-            tt.add_row("No data", Text("Install osx-cpu-temp or run with sudo", style="dim"))
+            tt.add_row(
+                Text("No sensor data", style="bold yellow"),
+                Text("See install options above ↑", style="dim"),
+            )
 
         ft = self.query_one("#fan-table", DataTable)
         ft.clear()
         if fans:
             for name, rpm in fans.items():
-                color = "red" if rpm > 4000 else "yellow" if rpm > 2500 else "green"
+                color = "red" if rpm > 4500 else "yellow" if rpm > 2800 else "green"
                 ft.add_row(name, Text(f"{rpm:,} RPM", style=f"bold {color}"))
         else:
-            ft.add_row("No data", Text("No fan sensors detected", style="dim"))
+            ft.add_row(
+                Text("No fan data", style="bold yellow"),
+                Text("Run with sudo to enable fan readings", style="dim"),
+            )
 
-        if self._temp_history:
+        if self._temp_history and any(v > 0 for v in self._temp_history):
             self.query_one("#temp-spark", Sparkline).data = list(self._temp_history)
 
     def _update_processes(self) -> None:
